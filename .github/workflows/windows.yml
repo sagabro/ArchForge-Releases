@@ -1,0 +1,62 @@
+name: Windows desktop smoke test
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+        type: string
+      sha256:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SHA256: ${{ inputs.sha256 }}
+        run: |
+          if ($env:TAG -notmatch '^v[0-9a-z.-]+$') { throw "Invalid tag" }
+          gh release download $env:TAG -R $env:GITHUB_REPOSITORY -p ArchForge-Windows-x64.zip
+          if ((Get-FileHash ArchForge-Windows-x64.zip).Hash -ne $env:SHA256) { throw "Checksum mismatch" }
+      - name: Start packaged engine and test inference and training
+        run: |
+          tar -xf ArchForge-Windows-x64.zip
+          New-Item -ItemType Directory 'test workspace'
+          $env:ELECTRON_RUN_AS_NODE = '1'
+          @'
+          const {fork}=require('child_process'),{resolve}=require('path'),fs=require('fs'),assert=require('assert')
+          const root=resolve('ArchForge/resources'),data=resolve('test workspace')
+          const child=fork(root+'/app/server.js',[],{cwd:root+'/app',env:{...process.env,ARCHFORGE_PYTHON:root+'/python/python.exe',ARCHFORGE_SESSION:'testing',ARCHFORGE_DB:data+'/storage',ARCHFORGE_DATA:data,PORT:"0",PYTHONUTF8:"1",PYTHONDONTWRITEBYTECODE:"1"}})
+          const timeout=setTimeout(()=>{child.kill();process.exit(2)},90000)
+          child.on('exit',code=>{clearTimeout(timeout);if(code)process.exitCode=code})
+          child.on('message',async({origin})=>{
+           const call=async(path,body,headers={})=>{
+           const r=await fetch(origin+'/'+path,{method:body?'POST':'GET',body:typeof body==='string'?body:JSON.stringify(body),headers:{origin,'X-ArchForge-Session':'testing',...headers}})
+           const text=await r.text();if(!r.ok)throw Error(text)
+           return path.includes('generate')?text:JSON.parse(text)
+           }
+           try{
+           assert.equal((await fetch(origin+'/registry')).status,403)
+           assert.deepEqual(await call('registry'),[])
+           assert.deepEqual(await call('originals'),[])
+           console.log(await call('probe',{parts:['Embedding','GQA','LM Head']}))
+           console.log(await call('pip-sizes'))
+           const {id}=await call('play/new',{})
+           console.log(await call('play/load/'+id,{experiment:'pip',kwargs:{}}))
+           const reply=await call('play/generate/'+id,{prompt:"User: Hello!\nAssistant:",limit:24,temperature:0,topK:40})
+           console.log(reply.split('\n').slice(-3));assert.ok(reply.includes('"done":true'))
+           await call('play/close/'+id,{})
+           let status=await call('pip-data','Hello from a local ArchForge training run. '.repeat(10),{'X-Training':encodeURIComponent(JSON.stringify({filename:'demo.txt',source:'local',size:'32x1',column:'text',steps:3,ext:'txt'}))})
+           while(status.active){await new Promise(ok=>setTimeout(ok,500));status=await call('pip-sizes')}
+           console.log(status);assert.ok(!status.failure && status.runs.length)
+           }catch(e){console.error(e);process.exitCode=1}finally{child.send("stop")}
+          })
+          '@ | Set-Content smoke.cjs
+          & .\ArchForge\ArchForge.exe smoke.cjs
+          exit $LASTEXITCODE
