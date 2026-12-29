@@ -55,8 +55,12 @@ jobs:
            let status=await call('pip-data','Hello from a local ArchForge training run. '.repeat(10),{'X-Training':encodeURIComponent(JSON.stringify({filename:'demo.txt',source:'local',size:'32x1',column:'text',steps:3,ext:'txt'}))})
            while(status.active){await new Promise(ok=>setTimeout(ok,500));status=await call('pip-sizes')}
            console.log(status);assert.ok(!status.failure && status.runs.length)
+           fs.writeFileSync('passed.txt','Inference and training completed')
            }catch(e){console.error(e);process.exitCode=1}finally{child.send("stop")}
           })
           '@ | Set-Content smoke.cjs
-          & .\ArchForge\ArchForge.exe smoke.cjs
-          exit $LASTEXITCODE
+          $proc = Start-Process -FilePath .\ArchForge\ArchForge.exe -ArgumentList smoke.cjs -Wait -PassThru -RedirectStandardOutput smoke.log -RedirectStandardError error.log
+          Get-Content error.log
+          Get-Content smoke.log
+          if ($proc.ExitCode -ne 0 -or !(Test-Path passed.txt)) { throw "Engine test did not complete" }
+          Get-Content passed.txt
